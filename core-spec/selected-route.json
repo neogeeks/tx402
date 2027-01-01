@@ -1,0 +1,11 @@
+{
+  "description": "A local destination policy must run again before reserving a repriced retry.",
+  "firstAmountAtomic": "50000",
+  "newAmountAtomic": "70000",
+  "expected": {
+    "code": "TX402_POLICY_DOMAIN",
+    "signedAttempts": 1,
+    "reservedAtomic": "0",
+    "committedAtomic": "0"
+  }
+}

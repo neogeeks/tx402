@@ -81,6 +81,20 @@ npx tx402 call https://api.example.com/v1/inference --max-spend "0.10 USDC" --dr
 `--dry-run` plans the payment and prints what would be signed. It never invokes a signer and never
 reserves budget. No flag accepts a private key, and none ever will.
 
+## Optional destination check
+
+Pass a synchronous `allowSelectedRoute` callback to narrow which selected destinations
+your client accepts. Return a literal boolean true to continue. A denial,
+exception or malformed result stops the attempt with `TX402_POLICY_DOMAIN`.
+Omitting the callback preserves the existing behavior.
+
+The callback receives a detached record containing `url`, `method`, `resource`
+(the challenge URL), `network`, `scheme`, `asset`, `amountAtomic`, `payTo`,
+`maxTimeoutSeconds` and `extra`. Use local data only. Keep URLs out of logs.
+The initial request and balance lookup have already happened. Dry runs and
+each payment attempt check the selected route before reservation. Inspect-only
+requests do not select a route. This check cannot authorize payment by itself.
+
 ## Design commitments
 
 - **Non-custodial.** The core API accepts signer abstractions, never a raw private key string.

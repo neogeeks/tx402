@@ -12,6 +12,11 @@ a minor to break you but this project still refuses to let it happen quietly.
 
 ## [Unreleased]
 
+### Added
+
+- Added an optional local destination check before reservation on each payment attempt and
+  dry run in TypeScript and both Python clients.
+
 ## [0.2.0] - 2026-08-12
 
 "Unquestionably safe, phase 1a." 0.2.0 turns the per-process spend guardrails into a **fleet**

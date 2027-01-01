@@ -43,6 +43,7 @@ import {
 import {
   AmbiguousPaymentError,
   ConfigurationError,
+  DomainNotAllowedError,
   InvalidPaymentRequiredError,
   NonReplayableRequestError,
   PaidRedirectBlockedError,
@@ -139,6 +140,24 @@ export interface Tx402Timeouts {
 }
 
 export interface Tx402ClientConfig {
+  /** Optional local destination policy. Only literal true admits a selected route.
+   * Runs on plan and each payment attempt, before reservation. No I/O or signing.
+   * Use a previously prepared local snapshot. Never log URLs or challenge data.
+   */
+  readonly allowSelectedRoute?: (
+    input: Readonly<{
+      url: string;
+      method: string;
+      resource: string;
+      scheme: string;
+      network: string;
+      asset: string;
+      amountAtomic: string;
+      payTo: string;
+      maxTimeoutSeconds: number;
+      extra: Readonly<Record<string, unknown>>;
+    }>,
+  ) => boolean;
   readonly signers?: Tx402Signers;
   readonly policy?: PolicyConfig;
   readonly timeouts?: Tx402Timeouts;
@@ -584,6 +603,7 @@ export async function issuePaidRetry(
 /* ------------------------------------------------------------------------------------- */
 
 interface ClientRuntime {
+  readonly allowSelectedRoute: Tx402ClientConfig["allowSelectedRoute"];
   readonly manifest: ReleaseManifest;
   readonly policyEngine: PolicyEngine;
   readonly spendStore: SpendStore;
@@ -640,6 +660,44 @@ async function adapterFor(
       },
     );
   }
+}
+
+// Use the same local destination restriction for dry runs and actual attempts.
+// A denial must not reserve budget, establish a recipient pin or reach signing.
+function checkSelectedRoute(
+  runtime: ClientRuntime,
+  prepared: PreparedRequest,
+  challenge: NormalizedPaymentRequired,
+  requirement: PolicyRequirement,
+  requestId: string,
+): void {
+  const allow = runtime.allowSelectedRoute;
+  if (allow === undefined) return;
+  try {
+    const result = allow(
+      Object.freeze({
+        url: prepared.url,
+        method: prepared.method,
+        resource: challenge.resource.url,
+        scheme: requirement.scheme,
+        network: requirement.network,
+        asset: requirement.asset,
+        amountAtomic: requirement.amountAtomic,
+        payTo: requirement.payTo,
+        maxTimeoutSeconds: requirement.maxTimeoutSeconds,
+        extra: structuredClone(requirement.extra),
+      }),
+    );
+    if (result === true) return;
+    // An untyped caller may accidentally pass an async function. Deny immediately.
+    if (typeof result !== "boolean") void Promise.resolve(result).catch(() => undefined);
+  } catch {
+    // Keep application errors and private evidence out of diagnostics.
+  }
+  throw new DomainNotAllowedError("Selected destination denied by buyer policy", {
+    context: context(requestId, "policy"),
+    details: { normalizedHost: prepared.policyScope },
+  });
 }
 
 interface SelectedRoute {
@@ -956,6 +1014,8 @@ async function attemptPayment(
     selectedHealthScore: selected.plan.selected.healthScore,
     selectedRank: selected.plan.selected.rank,
   });
+
+  checkSelectedRoute(runtime, prepared, challenge, selected.requirement, requestId);
 
   /* Reservation — atomic, and strictly before the signer exists in this scope. */
   const requestHash = fingerprintRequest({
@@ -1572,6 +1632,15 @@ export function createTx402Client(config: Tx402ClientConfig = {}): Tx402Client {
       details: { configPath: "allowInsecureLocalhost", reason: "expected-boolean" },
     });
   }
+  if (
+    config.allowSelectedRoute !== undefined &&
+    typeof config.allowSelectedRoute !== "function"
+  ) {
+    throw new ConfigurationError("allowSelectedRoute must be a function", {
+      context: context("configuration", "initial"),
+      details: { configPath: "allowSelectedRoute", reason: "expected-function" },
+    });
+  }
   const manifest = config.manifest ?? BUNDLED_MANIFEST;
   assertValidReleaseManifest(manifest, {
     nowEpochMs: config.clock?.now() ?? Date.now(),
@@ -1647,6 +1716,7 @@ export function createTx402Client(config: Tx402ClientConfig = {}): Tx402Client {
   }
 
   const runtime: ClientRuntime = {
+    allowSelectedRoute: config.allowSelectedRoute,
     manifest,
     policyEngine,
     spendStore,
@@ -1821,6 +1891,13 @@ export function createTx402Client(config: Tx402ClientConfig = {}): Tx402Client {
         selectedRank: selected.plan.selected.rank,
       });
 
+      checkSelectedRoute(
+        runtime,
+        prepared,
+        paymentRequired,
+        selected.requirement,
+        requestId,
+      );
       return Object.freeze({
         requestId,
         response,

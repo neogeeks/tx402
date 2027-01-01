@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -29,6 +30,7 @@ from x402.schemas import (
 from tx402 import (
     AmbiguousPaymentError,
     AsyncTx402Client,
+    DomainNotAllowedError,
     InsufficientLiquidityError,
     MemorySpendStore,
     PaidRedirectBlockedError,
@@ -403,6 +405,42 @@ class TestRpcFailover:
 
 
 class TestRechallengeLoop:
+    def test_recheck_destination_before_a_second_reservation(self) -> None:
+        fixture = json.loads(
+            (
+                Path(__file__).resolve().parents[3] / "core-spec/selected-route.json"
+            ).read_text()
+        )
+        expected = fixture["expected"]
+        merchant = Merchant(
+            offers=[
+                challenge(evm_requirement(fixture["firstAmountAtomic"])),
+                challenge(evm_requirement(fixture["newAmountAtomic"])),
+            ],
+            paid_statuses=[402, 200],
+        )
+        evm = EvmSigner()
+        store = MemorySpendStore()
+        with (
+            client(
+                merchant,
+                evm_signer=evm,
+                spend_store=store,
+                allow_selected_route=lambda row: (
+                    row["amountAtomic"] == fixture["firstAmountAtomic"]
+                ),
+            ) as sdk,
+            pytest.raises(DomainNotAllowedError) as caught,
+        ):
+            sdk.get(URL)
+        assert caught.value.code == expected["code"]
+        assert merchant.paid == expected["signedAttempts"]
+        assert len(evm.requests) == expected["signedAttempts"]
+        state = budget(store, f"{BASE}/erc20:{BASE_ASSET}")
+        assert [item.state for item in state.reservations] == ["released"]
+        assert state.committed_atomic == expected["committedAtomic"]
+        assert state.reserved_atomic == expected["reservedAtomic"]
+
     def test_t010_a_repriced_rechallenge_is_replanned_and_resigned(self) -> None:
         merchant = Merchant(
             offers=[

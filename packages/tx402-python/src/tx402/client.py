@@ -25,6 +25,7 @@ That disposition is not branched on here — it lives in
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import inspect
 import secrets
@@ -73,6 +74,7 @@ from tx402.errors import (
     TX402_ERROR_CODES,
     AmbiguousPaymentError,
     ConfigurationError,
+    DomainNotAllowedError,
     NonReplayableRequestError,
     PaidRedirectBlockedError,
     Phase,
@@ -439,6 +441,7 @@ class _Core:
     def __init__(
         self,
         *,
+        allow_selected_route: Callable[[Mapping[str, Any]], bool] | None,
         evm_signer: object,
         solana_signer: object,
         policy: PolicyEngine,
@@ -454,6 +457,7 @@ class _Core:
         logger: Tx402Logger,
         monotonic: Monotonic,
     ) -> None:
+        self.allow_selected_route = allow_selected_route
         self.evm_signer = evm_signer
         self.solana_signer = solana_signer
         self.policy = policy
@@ -824,6 +828,45 @@ class _Core:
             probe=probe,
         )
         return self._selection(plan, request_id)
+
+    def check_selected_route(
+        self,
+        request: httpx.Request,
+        challenge: Mapping[str, Any],
+        selection: _Selection,
+        request_id: str,
+    ) -> None:
+        """Apply the local destination restriction before any reservation."""
+        if self.allow_selected_route is None:
+            return
+        requirement = selection.requirement.requirement
+        try:
+            result: object = self.allow_selected_route(
+                {
+                    "url": str(request.url),
+                    "method": request.method,
+                    "resource": challenge["resource"]["url"],
+                    "scheme": requirement["scheme"],
+                    "network": requirement["network"],
+                    "asset": requirement["asset"],
+                    "amountAtomic": requirement["amountAtomic"],
+                    "payTo": requirement["payTo"],
+                    "maxTimeoutSeconds": requirement["maxTimeoutSeconds"],
+                    "extra": copy.deepcopy(requirement["extra"]),
+                }
+            )
+            if result is True:
+                return
+            if inspect.iscoroutine(result):
+                result.close()
+        except Exception:
+            # Application errors may contain sensitive details.
+            pass
+        raise DomainNotAllowedError(
+            "Selected destination denied by buyer policy",
+            context=Tx402ErrorContext(request_id=request_id, phase="policy"),
+            details={"normalizedHost": normalize_policy_host(str(request.url))},
+        )
 
     def _selection(self, plan: RoutePlan, request_id: str) -> _Selection:
         network_id = plan.selected_requirement.requirement["network"]
@@ -1913,6 +1956,7 @@ def _validate_logger(logger: object) -> None:
 
 def _build_core(
     *,
+    allow_selected_route: Callable[[Mapping[str, Any]], bool] | None,
     evm_signer: object,
     solana_signer: object,
     policy: Policy | None,
@@ -1945,6 +1989,8 @@ def _build_core(
     _validate_initial_timeout(initial_request_timeout_ms)
     _validate_retry_timeout(payment_retry_timeout_ms)
     _validate_logger(logger)
+    if allow_selected_route is not None and not callable(allow_selected_route):
+        raise _configuration("allow_selected_route", "expected-function")
     # `is None`, not `or`: a perfectly valid adapter that defines `__len__` or `__bool__`
     # — an empty-at-startup database-backed store is the obvious one — is falsey, and `or`
     # silently replaced it with an in-memory store, so a fleet-wide cap became per-process
@@ -1973,6 +2019,7 @@ def _build_core(
             },
         )
     core = _Core(
+        allow_selected_route=allow_selected_route,
         evm_signer=evm_signer,
         solana_signer=solana_signer,
         policy=engine,
@@ -2061,6 +2108,7 @@ class Tx402Transport(httpx.BaseTransport):
             core.log_payment_required(request_id, challenge, started_at=started_at)
             decision = core.decide(challenge, request_id, host)
             selection = core.plan(decision, request_id, core.clock())
+            core.check_selected_route(request, challenge, selection, request_id)
             return _plan_from(request_id, response, challenge, selection)
         except Tx402Error as error:
             core.log_request_failed(error)
@@ -2115,6 +2163,7 @@ class Tx402Transport(httpx.BaseTransport):
         core = self._core
         decision = core.decide(challenge, request_id, prepared.host)
         selection = core.plan(decision, request_id, core.clock())
+        core.check_selected_route(prepared.request, challenge, selection, request_id)
         reservation, request_hash = core.reserve_or_fail(
             selection=selection,
             prepared=prepared,
@@ -2236,6 +2285,7 @@ class AsyncTx402Transport(httpx.AsyncBaseTransport):
             core.log_payment_required(request_id, challenge, started_at=started_at)
             decision = await core.decide_async(challenge, request_id, host)
             selection = await core.plan_async(decision, request_id, core.clock())
+            core.check_selected_route(request, challenge, selection, request_id)
             return _plan_from(request_id, response, challenge, selection)
         except Tx402Error as error:
             core.log_request_failed(error)
@@ -2281,6 +2331,7 @@ class AsyncTx402Transport(httpx.AsyncBaseTransport):
         core = self._core
         decision = await core.decide_async(challenge, request_id, prepared.host)
         selection = await core.plan_async(decision, request_id, core.clock())
+        core.check_selected_route(prepared.request, challenge, selection, request_id)
         reservation, request_hash = await core.reserve_or_fail_async(
             selection=selection,
             prepared=prepared,
@@ -2347,6 +2398,7 @@ class Tx402Client:
     def __init__(
         self,
         *,
+        allow_selected_route: Callable[[Mapping[str, Any]], bool] | None = None,
         evm_signer: object = None,
         solana_signer: object = None,
         policy: Policy | None = None,
@@ -2366,6 +2418,7 @@ class Tx402Client:
         monotonic: Monotonic = monotonic_ms,
     ) -> None:
         core, store = _build_core(
+            allow_selected_route=allow_selected_route,
             evm_signer=evm_signer,
             solana_signer=solana_signer,
             policy=policy,
@@ -2445,6 +2498,7 @@ class AsyncTx402Client:
     def __init__(
         self,
         *,
+        allow_selected_route: Callable[[Mapping[str, Any]], bool] | None = None,
         evm_signer: object = None,
         solana_signer: object = None,
         policy: Policy | None = None,
@@ -2464,6 +2518,7 @@ class AsyncTx402Client:
         monotonic: Monotonic = monotonic_ms,
     ) -> None:
         core, store = _build_core(
+            allow_selected_route=allow_selected_route,
             evm_signer=evm_signer,
             solana_signer=solana_signer,
             policy=policy,
