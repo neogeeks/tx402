@@ -19,6 +19,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 import { createEvmRpcStub, type EvmRpcStub } from "@tx402-dev/evm-rpc-stub";
 import { createTestMerchant } from "@tx402-dev/test-merchant";
@@ -157,6 +158,48 @@ function client(overrides: Parameters<typeof createTx402Client>[0] = {}) {
 }
 
 describe("T-010 repeated 402 with a fresh challenge", () => {
+  it("vetoes a repriced challenge before a second reservation", async () => {
+    const fixture = JSON.parse(
+      readFileSync(
+        new URL("../../../core-spec/selected-route.json", import.meta.url),
+        "utf8",
+      ),
+    ) as {
+      firstAmountAtomic: string;
+      newAmountAtomic: string;
+      expected: {
+        code: string;
+        signedAttempts: number;
+        reservedAtomic: string;
+        committedAtomic: string;
+      };
+    };
+    const server = await startMerchant({
+      scenario: "rechallenge-once",
+      requirements: [{ ...REQUIREMENT, amount: fixture.firstAmountAtomic }],
+      rechallengeRequirements: [{ ...REPRICED, amount: fixture.newAmountAtomic }],
+    });
+    const log: string[] = [];
+    const seen: string[] = [];
+    const tx402 = client({
+      spendStore: recordingStore(log),
+      allowSelectedRoute: ({ amountAtomic }) => {
+        seen.push(amountAtomic);
+        return amountAtomic === fixture.firstAmountAtomic;
+      },
+    });
+    await expect(tx402.fetch(`${server.url}/resource`)).rejects.toMatchObject({
+      code: fixture.expected.code,
+      retryable: false,
+    });
+    expect(seen).toEqual([fixture.firstAmountAtomic, fixture.newAmountAtomic]);
+    expect(log).toEqual(["reserve", "release"]);
+    expect(signer.nonces).toHaveLength(fixture.expected.signedAttempts);
+    expect(server.paidRequests).toHaveLength(fixture.expected.signedAttempts);
+    expect(tx402.getBudgetState().reservedAtomic).toBe(fixture.expected.reservedAtomic);
+    expect(tx402.getBudgetState().committedAtomic).toBe(fixture.expected.committedAtomic);
+  });
+
   it("re-plans, re-reserves, and re-signs against the new challenge", async () => {
     const server = await startMerchant({
       scenario: "rechallenge-once",

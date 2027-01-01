@@ -40,6 +40,20 @@ it. A merchant that re-challenges gets a freshly parsed challenge and a new sign
 Both `Tx402Client` and `AsyncTx402Client` are provided, and both support Base (EIP-3009) and
 Solana (SPL exact transfer).
 
+## Optional destination check
+
+Pass a synchronous `allow_selected_route` callback to narrow which selected destinations
+your client accepts. Return a literal boolean true to continue. A denial,
+exception or malformed result stops the attempt with `TX402_POLICY_DOMAIN`.
+Omitting the callback preserves the existing behavior.
+
+The callback receives a detached record containing `url`, `method`, `resource`
+(the challenge URL), `network`, `scheme`, `asset`, `amountAtomic`, `payTo`,
+`maxTimeoutSeconds` and `extra`. Use local data only. Keep URLs out of logs.
+The initial request and balance lookup have already happened. Dry runs and
+each payment attempt check the selected route before reservation. Inspect-only
+requests do not select a route. This check cannot authorize payment by itself.
+
 ## Design commitments
 
 - **Non-custodial.** The core API accepts signer abstractions, never raw private key strings.

@@ -1178,3 +1178,55 @@ def test_recipient_allowlist_recipients_string_is_rejected_not_iterated() -> Non
             ),
         )
     assert raised.value.details["configPath"] == "recipient_policy.allow[0].recipients"
+
+
+@pytest.mark.parametrize("mode", ["deny", "throw", "malformed"])
+def test_selected_destination_denial(mode: str) -> None:
+    signer = Signer()
+    merchant = Merchant()
+    seen: list[Any] = []
+
+    def allow(route: Any) -> bool:
+        seen.append(route)
+        if mode == "throw":
+            raise ValueError("private detail")
+        if mode == "malformed":
+            return "yes"  # type: ignore[return-value]
+        return False
+
+    with client(merchant, signer=signer, allow_selected_route=allow) as sdk:
+        with pytest.raises(DomainNotAllowedError):
+            sdk.plan("POST", URL)
+        with pytest.raises(DomainNotAllowedError) as caught:
+            sdk.post(URL)
+        assert "private detail" not in str(caught.value)
+        assert (
+            sdk.get_budget_state(
+                policy_scope="merchant.test", asset_id=f"{NETWORK}/erc20:{ASSET}"
+            ).reserved_atomic
+            == "0"
+        )
+    assert len(seen) == 2
+    assert seen[0]["url"] == seen[0]["resource"] == URL
+    assert seen[0]["method"] == "POST"
+    assert seen[0]["amountAtomic"] == "50000"
+    assert len(merchant.requests) == 2
+    assert signer.requests == []
+
+
+@pytest.mark.asyncio
+async def test_async_selected_destination_rechecked_after_plan() -> None:
+    merchant = Merchant()
+    signer = Signer()
+    decisions = iter([True, False])
+    async with AsyncTx402Client(
+        evm_signer=signer,
+        transport=httpx.MockTransport(merchant),
+        evm_rpc_transport=rpc_transport(),
+        allow_selected_route=lambda _: next(decisions),
+    ) as sdk:
+        await sdk.plan("POST", URL)
+        with pytest.raises(DomainNotAllowedError):
+            await sdk.post(URL)
+    assert len(merchant.requests) == 2
+    assert signer.requests == []
